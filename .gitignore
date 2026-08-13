@@ -1,7 +1,6 @@
 # Quartus temporary directories
 db/
 incremental_db/
-output_files/
 simulation/
 
 # Quartus temporary & backup files
