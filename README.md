@@ -37,8 +37,3 @@ The design focuses on optimizing area and performance by reusing a shared 320-bi
 - **ISA & Interconnect:** RISC-V RV32I, Wishbone B4 Bus Standard
 - **EDA Tools:** Intel Quartus Prime, ModelSim, TimeQuest Timing Analyzer, PowerPlay Power Analyzer
 - **Software Toolchain:** RISC-V GCC, C Programming Language
-
-## Author
-Nguyen Pham Quang Binh  
-Faculty of Computer Engineering  
-University of Information Technology (UIT), VNU-HCM
