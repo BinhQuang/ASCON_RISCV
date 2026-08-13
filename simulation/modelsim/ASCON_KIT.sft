@@ -1,0 +1,5 @@
+set tool_name "ModelSim-Altera (Verilog)"
+set corner_file_list {
+	{{"Slow Model"} {ASCON_KIT.vo ASCON_KIT_v.sdo}}
+	{{"Fast Model"} {ASCON_KIT_fast.vo ASCON_KIT_v_fast.sdo}}
+}

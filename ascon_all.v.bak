@@ -1,0 +1,241 @@
+module ascon_all (
+    input  wire clk, rst_n, start,
+    input  wire [1:0] mode_sel,      // 00: AEAD, 01: MAC, 10: PRF, 11: HASH
+    input  wire [127:0] key, nonce, 
+    input  wire [31:0] t_length,
+    input  wire [63:0] data_in_0, data_in_1, data_in_2, data_in_3, 
+    input  wire data_valid, last_block, decrypt_mode, is_ad_phase,ad_empty,
+    
+    output reg  [63:0]  data_out_0, 
+    output reg  [63:0]  data_out_1, 
+    output reg  [127:0] tag,
+    output reg          valid_out, ready
+	 
+);
+
+    wire [63:0] iv_prf = {16'h8080, 8'h8C, 8'h00, t_length};
+    localparam IDLE=0, INIT_PERM=1, WAIT_DATA=2, RUN_PERM=3, FINALIZE=4, SQUEEZE=5, FINAL_PERM=6, DONE=7;
+    
+    reg [3:0]  state;
+    reg [3:0]  round_cnt;
+    reg [63:0] x0, x1, x2, x3, x4; 
+    reg [127:0] key_reg;
+    reg [31:0] bit_count; // Dùng để đếm số bit đã vắt cho PRF và HASH
+    reg        last_block_reg, ad_phase_reg;
+
+    wire [63:0] x0_n, x1_n, x2_n, x3_n, x4_n;
+    wire is_aead = (mode_sel == 2'b00);
+    wire is_hash = (mode_sel == 2'b11);
+
+    // Logic chọn vòng hoán vị: Hash luôn dùng 12 vòng [cite: 152]
+    wire [3:0] perm_idx = (is_hash) ? round_cnt : 
+                          (!is_aead) ? round_cnt : 
+                          ((state == RUN_PERM) ? (round_cnt + 4'd6) : round_cnt);
+
+    ascon_permutation u_perm (
+        .x0_in(x0), .x1_in(x1), .x2_in(x2), .x3_in(x3), .x4_in(x4), .round_idx(perm_idx),
+        .x0_out(x0_n), .x1_out(x1_n), .x2_out(x2_n), .x3_out(x3_n), .x4_out(x4_n)
+    );
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            state <= IDLE; ready <= 1; valid_out <= 0;
+            x0<=0; x1<=0; x2<=0; x3<=0; x4<=0;
+            tag<=0; data_out_0<=0; data_out_1 <= 0; bit_count <= 0;
+        end else begin
+            case (state)
+                IDLE: begin
+                    ready <= 1; valid_out <= 0; bit_count <= 0; 
+                    if (start) begin
+                        ready <= 0; key_reg <= key; round_cnt <= 0;state <= INIT_PERM;
+                        if (mode_sel == 2'b01) begin      // MAC
+                            x0 <= 64'h80808c0000000080; x1 <= key[127:64]; x2 <= key[63:0];
+                            x3 <= 64'b0; x4 <= 64'b0; 
+                        end else if (mode_sel == 2'b10) begin // PRF
+                            x0 <= iv_prf; x1 <= key[127:64]; x2 <= key[63:0];
+                            x3 <= 64'b0; x4 <= 64'b0; 
+                        end else if (mode_sel == 2'b00) begin // AEAD
+                            x0 <= 64'h80400c0600000000; x1 <= key[127:64]; x2 <= key[63:0];
+                            x3 <= nonce[127:64]; x4 <= nonce[63:0]; 
+                        end else if (mode_sel == 2'b11) begin // HASHING
+                            // Nạp IV precomputed cho ASCON-HASH 
+                            x0 <= 64'hee9398aadb67f03d; x1 <= 64'h8bb21831c60f1002;
+                            x2 <= 64'hb48a92db98d5da62; x3 <= 64'h43189921b8f8e3e8;
+                            x4 <= 64'h348fa5c9d525e140; 
+                        end
+                    end
+                end
+
+                INIT_PERM: begin
+						  if (is_hash) begin
+								state <= WAIT_DATA; // Đối với Hash, không chạy hoán vị khởi tạo Pa từ trạng thái này (đã dùng IV precomputed)
+								ready <= 1;
+						  end else if (round_cnt == 11) begin
+								// 1. Cập nhật các từ mã x0, x1, x2 sau khi kết thúc 12 vòng hoán vị Pa [cite: 1095]
+								x0 <= x0_n; 
+								x1 <= x1_n; 
+								x2 <= x2_n;
+								
+								// 2. Xử lý cho chế độ AEAD [cite: 1096]
+								if (is_aead) begin 
+									 // Thanh ghi x3: Chỉ XOR với một nửa Khóa bí mật (luôn giữ nguyên) [cite: 1096]
+									 x3 <= x3_n ^ key_reg[127:64]; 
+									 
+									 // Thanh ghi x4: XOR với nửa Khóa bí mật còn lại[cite: 1097]. 
+									 // ĐỒNG THỜI, nếu AD rỗng (ad_empty = 1), thực hiện luôn phân tách miền bằng cách XOR thêm 64'h1.
+									 if (ad_empty) begin
+										  x4 <= x4_n ^ key_reg[63:0] ^ 64'h1; // Kết hợp cả XOR Khóa và Phân tách miền [cite: 1097, 163]
+									 end else begin
+										  x4 <= x4_n ^ key_reg[63:0];          // Luồng chạy bình thường khi có AD [cite: 1097]
+									 end
+								end else begin
+									 // 3. Đối với các chế độ không phải AEAD (như MAC/PRF), giữ nguyên giá trị hoán vị [cite: 1097, 1098]
+									 x3 <= x3_n; 
+									 x4 <= x4_n;
+								end
+								
+								// Chuyển trạng thái và đặt lại các cờ điều khiển [cite: 1098, 1099]
+								state <= WAIT_DATA; 
+								ready <= 1; 
+								round_cnt <= 0;
+						  end else begin
+								// Nếu chưa đủ 12 vòng hoán vị, tiếp tục tính toán [cite: 1099, 1100]
+								x0 <= x0_n; x1 <= x1_n; x2 <= x2_n; x3 <= x3_n; x4 <= x4_n;
+								round_cnt <= round_cnt + 1;
+						  end
+					 end
+
+                WAIT_DATA: begin
+                    valid_out <= 0;
+                    if (data_valid) begin
+                        ready <= 0; round_cnt <= 0;
+                        last_block_reg <= last_block; ad_phase_reg <= is_ad_phase;
+                        if (is_hash) begin
+                            x0 <= x0 ^ data_in_0; // Hash absorbing rate 64 
+                            state <= RUN_PERM;
+                        end else if (is_aead) begin
+                            if (is_ad_phase) begin
+                                x0 <= x0 ^ data_in_0; state <= RUN_PERM;
+                            end else begin
+                                data_out_0 <= x0 ^ data_in_0;
+                                x0 <= decrypt_mode ? data_in_0 : (x0 ^ data_in_0);
+                                valid_out <= 1;
+                                state <= last_block ? FINALIZE : RUN_PERM;
+                            end
+                        end else begin // MAC/PRF
+                            x0 <= x0 ^ data_in_0; x1 <= x1 ^ data_in_1;
+                            x2 <= x2 ^ data_in_2; x3 <= x3 ^ data_in_3;
+                            if (last_block) x4 <= x4 ^ 64'h1;
+                            state <= RUN_PERM;
+                        end
+                    end
+                end
+
+                RUN_PERM: begin
+                    // Kết thúc vòng: 11 vòng cho Hash/MAC/PRF, 5 vòng cho AEAD Data 
+                    if ((!is_aead && round_cnt == 11) || (is_aead && round_cnt == 5)) begin
+                        x0 <= x0_n; x1 <= x1_n; x2 <= x2_n; x3 <= x3_n;
+                        if (is_aead && ad_phase_reg && last_block_reg) x4 <= x4_n ^ 64'h1;
+                        else x4 <= x4_n;
+
+                        if (last_block_reg) begin
+                            // NHÁNH 1: CỦA PRF VÀ HASH (Đã được bơm dữ liệu _n ngay lập tức)
+                            if (is_hash || mode_sel == 2'b10) begin 
+                                state <= SQUEEZE;
+                                valid_out <= 1; 
+                                
+                                data_out_0 <= x0_n;
+                                if (mode_sel == 2'b11) data_out_1 <= 64'b0; // Hash
+                                else                   data_out_1 <= x1_n;  // PRF
+                            end
+                            // NHÁNH 2: CỦA MAC (Cô lập an toàn)
+                            else if (mode_sel == 2'b01) begin 
+                                tag <= {x0_n, x1_n}; 
+                                state <= DONE; 
+                            end 
+                            // NHÁNH 3: CỦA AEAD (Cô lập an toàn)
+                            else if (is_aead && !ad_phase_reg) state <= FINALIZE;
+                            else state <= WAIT_DATA;
+                        end else state <= WAIT_DATA;
+                        
+                        ready <= 1; round_cnt <= 0;
+                    end else begin
+                        x0<=x0_n; x1<=x1_n; x2<=x2_n; x3<=x3_n; x4<=x4_n;
+                        round_cnt <= round_cnt + 1;
+                    end
+                end
+                SQUEEZE: begin
+                    // 1. Đưa dữ liệu ra ngõ ra ngay lập tức
+                    data_out_0 <= x0; 
+                    if (mode_sel == 2'b11) data_out_1 <= 64'b0; // Hash
+                    else                   data_out_1 <= x1;    // PRF
+                    
+                    // 2. Dâng cờ báo hiệu đã có data mới và đang đứng đợi
+                    valid_out  <= 1;
+                    ready      <= 1; 
+                    
+                    // 3. CHỈ CHẠY TIẾP KHI NHẬN ĐƯỢC LỆNH TỪ CPU (data_valid)
+                    if (data_valid) begin 
+                        valid_out <= 0;
+                        ready     <= 0;
+                        
+                        if (mode_sel == 2'b11) begin // Hash
+                            if (bit_count + 64 >= 256) state <= DONE;
+                            else begin
+                                state <= FINAL_PERM;
+                                bit_count <= bit_count + 64;
+                                round_cnt <= 0;
+                            end
+                        end else begin // PRF
+                            if (bit_count + 128 >= t_length) state <= DONE;
+                            else begin
+                                state <= FINAL_PERM;
+                                bit_count <= bit_count + 128;
+                                round_cnt <= 0;
+                            end
+                        end
+                    end
+                end 
+
+                FINALIZE: begin
+                    x1 <= x1 ^ key_reg[127:64]; x2 <= x2 ^ key_reg[63:0];
+                    state <= FINAL_PERM; round_cnt <= 0;
+                end
+
+                FINAL_PERM: begin
+                    valid_out <= 0; 
+                    if (round_cnt == 11) begin
+                        x0<=x0_n; x1<=x1_n; x2<=x2_n; x3<=x3_n; x4<=x4_n;
+                        
+                        // NHÁNH 1: CỦA PRF VÀ HASH (Vắt các vòng tiếp theo)
+                        if (is_hash || mode_sel == 2'b10) begin
+                            state <= SQUEEZE;
+                            valid_out <= 1;
+                            ready <= 1;
+                            
+                            data_out_0 <= x0_n;
+                            if (mode_sel == 2'b11) data_out_1 <= 64'b0; // Hash
+                            else                   data_out_1 <= x1_n;  // PRF
+                        end
+                        // NHÁNH 2: CỦA AEAD CHỐT TAG (Cô lập an toàn)
+                        else begin
+                            tag <= { x3_n ^ key_reg[127:64], x4_n ^ key_reg[63:0] };
+                            state <= DONE;
+                        end
+                        round_cnt <= 0;
+                    end else begin
+                        x0<=x0_n; x1<=x1_n; x2<=x2_n; x3<=x3_n; x4<=x4_n;
+                        round_cnt <= round_cnt + 1;
+                    end
+                end
+
+                DONE: begin
+                    ready <= 1;
+                    if (is_hash || mode_sel == 2'b10) valid_out <= 0; // Đã xong vắt
+                    else valid_out <= 1; // AEAD/MAC báo valid Tag
+                    if (!start) state <= IDLE;
+                end
+            endcase
+        end
+    end
+endmodule
