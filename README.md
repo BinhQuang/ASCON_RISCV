@@ -35,5 +35,5 @@ The design focuses on optimizing area and performance by reusing a shared 320-bi
 ## Tools & Technologies
 - **Hardware Description Language:** Verilog HDL
 - **ISA & Interconnect:** RISC-V RV32I, Wishbone B4 Bus Standard
-- **EDA Tools:** Intel Quartus Prime, ModelSim, TimeQuest Timing Analyzer, PowerPlay Power Analyzer
+- **EDA Tools:** Intel Quartus, ModelSim,
 - **Software Toolchain:** RISC-V GCC, C Programming Language
